@@ -1,0 +1,12 @@
+*.pro.user*
+CMakeLists.txt.user*
+build*/
+android-build/
+.gradle/
+.qtc_clang/
+local.properties
+*.autosave
+*.apk
+*.aab
+*.keystore
+*.jks
