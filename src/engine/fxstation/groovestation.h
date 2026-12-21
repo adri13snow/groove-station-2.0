@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <random>
 
 #include "engine/fxstation/fxstationinstruments.h"
 #include "engine/fxstation/groovesynth.h"
@@ -71,8 +72,65 @@ class GrooveStation : public QObject {
     static constexpr int kCaptureBufferSize = 64;
 
     void trigger(int track, float velocity, int sampleOverride = -1);
-    void playStep(long long due);
+    void playStep(long long due, double barBeat);
     bool audible(int track) const;
+
+    // Arpeggiator (per synth track). All of this state is only touched on
+    // the audio thread: settings are copied from the controls in
+    // handleControls() and notes are registered from live input there and
+    // from sequencer steps in playStep().
+    struct ArpSettings {
+        bool enabled = false;
+        bool latch = false; // keep arpeggiating the last held chord after release
+        int mode = 0; // 0 up, 1 down, 2 up-down, 3 random
+        int rate = 2; // 0: 1 beat, 1: 1/2 beat, 2: 1/4 beat, 3: 1/8 beat
+        int octaves = 1;
+        float gate = 0.5f; // fraction of the arp interval a note sounds
+    };
+
+    struct ArpNote {
+        int8_t note = -1;
+        float velocity = 0.8f;
+    };
+    static constexpr int kArpHeldNotes = 16;
+
+    struct ArpState {
+        // Live-held keys (synth pads), in the order they were pressed
+        std::array<ArpNote, kArpHeldNotes> held{};
+        int heldCount = 0;
+        // Mirror of the held set as of the last note-on: the chord latch
+        // keeps arpeggiating after every key is released
+        std::array<ArpNote, kArpHeldNotes> latchedNotes{};
+        int latchedCount = 0;
+        // Chord triggered by the sequencer, arpeggiated until seqUntilBeat
+        std::array<ArpNote, kMaxChordNotes> seqNotes{};
+        int seqCount = 0;
+        double seqUntilBeat = 0.0;
+        // Beat (same clock as barBeat) of the next arp note
+        double nextTriggerBeat = 0.0;
+        int position = 0;
+        int lastIndex = -1;
+        int8_t currentNote = -1; // last arp note still tracked, or -1
+    };
+
+    // Per-pattern arp settings, packed into one atomic word per
+    // pattern/synth (on/latch/mode/rate/octaves/gate percent) so the
+    // save timer and the audio thread can share them without locks
+    static uint32_t packArpSettings(const ArpSettings& settings);
+    static ArpSettings unpackArpSettings(uint32_t packed);
+    void storeArpSettings(int pattern);
+    void applyArpSettings(int pattern);
+
+    void syncArpSettings(int synth, double barBeat);
+    void arpLiveNoteOn(int synth, int8_t note, float velocity, double barBeat);
+    void arpLiveNoteOff(int synth, int8_t note);
+    void arpSetSequencerNotes(int synth,
+            const std::array<ArpNote, kMaxChordNotes>& notes,
+            int count,
+            double untilBeat,
+            double barBeat);
+    int arpNextIndex(int synth, int count);
+    void processArpeggiator(int synth, double barBeat);
     void savePattern(int pattern);
     void loadPattern(int pattern);
 
@@ -113,6 +171,12 @@ class GrooveStation : public QObject {
     std::unique_ptr<fxstation::Instruments> m_pKits;
     std::unique_ptr<fxstation::GrooveSynth> m_pSynth;
 
+    std::array<ArpSettings, kSynthTracks> m_arpSettings{};
+    std::array<std::array<std::atomic<uint32_t>, kSynthTracks>, kPatterns>
+            m_arpPatternSettings{};
+    std::array<ArpState, kSynthTracks> m_arpStates{};
+    std::mt19937 m_random{1234};
+
     // Capture ring buffer
     std::array<LiveCaptureEvent, kCaptureBufferSize> m_captureBuffer{};
     int m_captureHead = 0;
@@ -138,6 +202,14 @@ class GrooveStation : public QObject {
     std::unique_ptr<ControlObject> m_pAuditionSample;
     std::unique_ptr<ControlObject> m_pAuditionIndex;
     std::unique_ptr<ControlObject> m_pAuditionVelocity;
+
+    // Arpeggiator controls (per synth track)
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpOn;
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpLatch;
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpMode;
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpRate;
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpOctaves;
+    std::array<std::unique_ptr<ControlObject>, kSynthTracks> m_pArpGate;
 
     // Synth Macro & Note Trigger Controls
     std::unique_ptr<ControlObject> m_pSynth1NoteOn;

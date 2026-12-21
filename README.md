@@ -14,6 +14,16 @@ y los QML son los originales; solo se sustituyó lo que dependía del resto de M
   decodificador de Mixxx, que admitía más formatos). Los kits van en recursos Qt.
 - `src/audio/`: salida AAudio (Android, baja latencia; NO usa Oboe) o QAudioSink (escritorio).
 
+## Arpeggiador (Synth 1 y Synth 2)
+
+Cada pista de synth tiene su arpeggiador (sidebar al seleccionar Synth 1/2):
+**ARP ON/OFF**, modo (UP, DOWN, UP-DN, RND), rate (1/4, 1/8, 1/16, 1/32),
+octavas (1–3), gate (knob ARP GATE) y **LATCH** (al activarlo, el último
+acorde pulsado sigue arpegiándose tras soltar las teclas). Arpegia las
+teclas mantenidas en Synth Keys o el acorde de cada paso del secuenciador,
+sincronizado al beat. Los ajustes se guardan **por patrón** en
+`groove-patterns.json`.
+
 ## Compilar (Android)
 Qt 6.8+ para Android (arm64-v8a), NDK y SDK 35. En Qt Creator: abrir
 `CMakeLists.txt`, elegir el kit Android y ejecutar. Por línea de comandos:

@@ -22,6 +22,9 @@ Rectangle {
         "Arp Square", "Organ Chords", "Brass Synth", "Deep Chord",
         "Detuned Saw", "Vocal Pad", "Sync Lead", "Acid 303 Sq"
     ]
+    // Arpeggiator choices, by control index (see GrooveStation.cpp)
+    readonly property var arpModes: ["UP", "DOWN", "UP-DN", "RND"]
+    readonly property var arpRates: ["1/4", "1/8", "1/16", "1/32"]
     readonly property var scaleNotes: [
         // Minor Scale intervals in semitones
         0, 2, 3, 5, 7, 8, 10, 12,
@@ -849,7 +852,7 @@ Rectangle {
                     }
                 }
 
-                // Synth Cutoff / Resonance / Decay knobs (for synths)
+                // Synth Cutoff / Resonance knobs and the arp gate (for synths)
                 RowLayout {
                     Layout.fillHeight: true
                     Layout.fillWidth: true
@@ -873,6 +876,112 @@ Rectangle {
                         group: "[GrooveStation]"
                         key: activeTrackControl.value === 6 ? "synth_1_resonance" : "synth_2_resonance"
                         label: "RES"
+                    }
+                    Skin.FxStationKnob {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        accentColor: root.colors[activeTrackControl.value]
+                        defaultValue: 0.5
+                        group: "[GrooveStation]"
+                        key: activeTrackControl.value === 6 ? "arp_1_gate" : "arp_2_gate"
+                        label: "ARP GATE"
+                        valueText: Math.round(value * 100) + "%"
+                    }
+                }
+
+                // Arpeggiator: held synth keys, or sequencer step chords
+                Mixxx.ControlProxy {
+                    id: arpOnControl
+                    group: "[GrooveStation]"
+                    key: activeTrackControl.value === 6 ? "arp_1_on" : "arp_2_on"
+                }
+                Mixxx.ControlProxy {
+                    id: arpLatchControl
+                    group: "[GrooveStation]"
+                    key: activeTrackControl.value === 6 ? "arp_1_latch" : "arp_2_latch"
+                }
+                Mixxx.ControlProxy {
+                    id: arpModeControl
+                    group: "[GrooveStation]"
+                    key: activeTrackControl.value === 6 ? "arp_1_mode" : "arp_2_mode"
+                }
+                Mixxx.ControlProxy {
+                    id: arpRateControl
+                    group: "[GrooveStation]"
+                    key: activeTrackControl.value === 6 ? "arp_1_rate" : "arp_2_rate"
+                }
+                Mixxx.ControlProxy {
+                    id: arpOctavesControl
+                    group: "[GrooveStation]"
+                    key: activeTrackControl.value === 6 ? "arp_1_octaves" : "arp_2_octaves"
+                }
+
+                Text {
+                    color: "#78909c"
+                    font.bold: true
+                    font.pixelSize: 9
+                    text: "ARPEGGIATOR"
+                    visible: activeTrackControl.value >= 6
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 26
+                    spacing: 2
+                    visible: activeTrackControl.value >= 6
+
+                    GrooveButton {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        active: arpOnControl.value > 0
+                        activeColor: "#ff4081"
+                        text: arpOnControl.value > 0 ? "ARP ON" : "ARP OFF"
+                        onClicked: arpOnControl.value = arpOnControl.value > 0 ? 0 : 1
+                    }
+                    GrooveButton {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        active: arpOnControl.value > 0
+                        text: root.arpModes[Math.max(0, Math.min(3, Math.round(arpModeControl.value)))]
+                        onClicked: arpModeControl.value = (Math.round(arpModeControl.value) + 1) % 4
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 26
+                    spacing: 2
+                    visible: activeTrackControl.value >= 6
+
+                    GrooveButton {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        active: arpOnControl.value > 0
+                        text: root.arpRates[Math.max(0, Math.min(3, Math.round(arpRateControl.value)))]
+                        onClicked: arpRateControl.value = (Math.round(arpRateControl.value) + 1) % 4
+                    }
+                    GrooveButton {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        active: arpOnControl.value > 0
+                        text: Math.max(1, Math.min(3, Math.round(arpOctavesControl.value))) + " OCT"
+                        onClicked: arpOctavesControl.value = Math.max(1, Math.min(3, Math.round(arpOctavesControl.value))) % 3 + 1
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 26
+                    spacing: 2
+                    visible: activeTrackControl.value >= 6
+
+                    GrooveButton {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        active: arpLatchControl.value > 0
+                        activeColor: "#ff4081"
+                        text: arpLatchControl.value > 0 ? "LATCH ON" : "LATCH OFF"
+                        onClicked: arpLatchControl.value = arpLatchControl.value > 0 ? 0 : 1
                     }
                 }
 

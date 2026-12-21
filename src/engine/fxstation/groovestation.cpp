@@ -44,6 +44,9 @@ constexpr int kRepeatSettings = 5;
 constexpr double kDefaultVelocity = 0.8;
 constexpr int kSaveIntervalMillis = 5000;
 constexpr int kFileVersion = 4;
+// Arp modes: up, down, up-down, random
+constexpr int kArpModeCount = 4;
+constexpr int kArpRateCount = 4;
 
 double defaultSampleForTrack(int t) {
     switch (t) {
@@ -92,6 +95,17 @@ int wrapStep(long long step, int length) {
         length = 1;
     }
     return static_cast<int>(((step % length) + length) % length);
+}
+
+// Arp rate index -> interval in beats: 1/4, 1/8, 1/16 and 1/32 notes
+double arpRateBeats(int rate) {
+    switch (std::clamp(rate, 0, 3)) {
+        case 0: return 1.0;
+        case 1: return 0.5;
+        case 3: return 0.125;
+        case 2:
+        default: return 0.25;
+    }
 }
 
 } // namespace
@@ -152,6 +166,22 @@ GrooveStation::GrooveStation()
     m_pSynth2Resonance = makeKnob(QStringLiteral("synth_2_resonance"), 0.0, 1.0, 0.5);
     m_pSynth2Decay = makeKnob(QStringLiteral("synth_2_decay"), 0.0, 1.0, 0.5);
 
+    // Arpeggiator controls (one set per synth track)
+    for (int st = 0; st < kSynthTracks; ++st) {
+        const QString synthStr = QString::number(st + 1);
+        m_pArpOn[st] = makeButton(QStringLiteral("arp_") + synthStr + QStringLiteral("_on"), true);
+        m_pArpLatch[st] = makeButton(
+                QStringLiteral("arp_") + synthStr + QStringLiteral("_latch"), true);
+        m_pArpMode[st] = makeButton(
+                QStringLiteral("arp_") + synthStr + QStringLiteral("_mode"), true, kArpModeCount);
+        m_pArpRate[st] = makeButton(
+                QStringLiteral("arp_") + synthStr + QStringLiteral("_rate"), true, kArpRateCount, 2.0);
+        m_pArpOctaves[st] = makeButton(
+                QStringLiteral("arp_") + synthStr + QStringLiteral("_octaves"), true, 3, 1.0);
+        m_pArpGate[st] = makeKnob(
+                QStringLiteral("arp_") + synthStr + QStringLiteral("_gate"), 0.1, 0.9, 0.5);
+    }
+
     // Per-track controls
     for (int t = 0; t < kTracks; ++t) {
         const QString trackStr = QString::number(t + 1);
@@ -192,6 +222,8 @@ GrooveStation::GrooveStation()
             }
         }
         for (int st = 0; st < kSynthTracks; ++st) {
+            m_arpPatternSettings[p][st].store(
+                    packArpSettings(ArpSettings{}), std::memory_order_relaxed);
             for (int s = 0; s < kSteps; ++s) {
                 for (int n = 0; n < kMaxChordNotes; ++n) {
                     m_synthPatterns[p][st][s][n] = SynthStepNote{};
@@ -243,12 +275,51 @@ void GrooveStation::loadFromFile() {
     m_pSwing->set(std::clamp(root.value(QStringLiteral("swing")).toDouble(0.0), 0.0, 0.5));
     m_pActiveTrack->set(std::clamp(root.value(QStringLiteral("active_track")).toInt(0), 0, kTracks - 1));
 
+    // Arpeggiator settings per pattern (absent in files saved before the
+    // arpeggiator; the first builds saved one global object per synth,
+    // which is kept working as the settings of every pattern)
+    const QJsonArray arp = root.value(QStringLiteral("arp")).toArray();
+    const auto arpSettingsFromJson = [](const QJsonObject& arpObj) {
+        ArpSettings settings;
+        settings.enabled = arpObj.value(QStringLiteral("on")).toInt(0) > 0;
+        settings.latch = arpObj.value(QStringLiteral("latch")).toInt(0) > 0;
+        settings.mode = std::clamp(
+                arpObj.value(QStringLiteral("mode")).toInt(0), 0, kArpModeCount - 1);
+        settings.rate = std::clamp(
+                arpObj.value(QStringLiteral("rate")).toInt(2), 0, kArpRateCount - 1);
+        settings.octaves = std::clamp(
+                arpObj.value(QStringLiteral("octaves")).toInt(1), 1, 3);
+        settings.gate = static_cast<float>(std::clamp(
+                arpObj.value(QStringLiteral("gate")).toDouble(0.5), 0.1, 0.9));
+        return settings;
+    };
+    if (!arp.isEmpty() && arp[0].isObject()) {
+        // Legacy global format: [synth1, synth2]
+        for (int st = 0; st < std::min<int>(arp.size(), kSynthTracks); ++st) {
+            const uint32_t packed = packArpSettings(arpSettingsFromJson(arp[st].toObject()));
+            for (int p = 0; p < kPatterns; ++p) {
+                m_arpPatternSettings[p][st].store(packed, std::memory_order_relaxed);
+            }
+        }
+    } else {
+        // Per-pattern format: arp[pattern][synth]
+        for (int p = 0; p < std::min<int>(arp.size(), kPatterns); ++p) {
+            const QJsonArray patternArp = arp[p].toArray();
+            for (int st = 0; st < std::min<int>(patternArp.size(), kSynthTracks); ++st) {
+                m_arpPatternSettings[p][st].store(
+                        packArpSettings(arpSettingsFromJson(patternArp[st].toObject())),
+                        std::memory_order_relaxed);
+            }
+        }
+    }
+
     if (version < 4) {
         // Upgrade from older versions: ensure correct default samples and clean groove
         for (int t = 0; t < kTracks; ++t) {
             m_pSamples[t]->set(defaultSampleForTrack(t));
             m_pLengths[t]->set(16);
         }
+        applyArpSettings(current);
         return;
     }
 
@@ -341,6 +412,26 @@ void GrooveStation::saveToFileIfChanged() {
         synthPatternsArray.append(synthsArray);
     }
 
+    // Per-pattern arp settings (savePattern(current) above refreshed the
+    // current pattern's slots from the controls)
+    QJsonArray arpArray;
+    for (int p = 0; p < kPatterns; ++p) {
+        QJsonArray patternArpArray;
+        for (int st = 0; st < kSynthTracks; ++st) {
+            const ArpSettings settings = unpackArpSettings(
+                    m_arpPatternSettings[p][st].load(std::memory_order_relaxed));
+            patternArpArray.append(QJsonObject{
+                    {QStringLiteral("on"), settings.enabled ? 1 : 0},
+                    {QStringLiteral("latch"), settings.latch ? 1 : 0},
+                    {QStringLiteral("mode"), settings.mode},
+                    {QStringLiteral("rate"), settings.rate},
+                    {QStringLiteral("octaves"), settings.octaves},
+                    {QStringLiteral("gate"), std::round(settings.gate * 100.0f) / 100.0},
+            });
+        }
+        arpArray.append(patternArpArray);
+    }
+
     const QJsonObject root{
             {QStringLiteral("version"), kFileVersion},
             {QStringLiteral("pattern"), current},
@@ -351,6 +442,7 @@ void GrooveStation::saveToFileIfChanged() {
             {QStringLiteral("samples"), samplesArray},
             {QStringLiteral("patterns"), patternsArray},
             {QStringLiteral("synth_notes"), synthPatternsArray},
+            {QStringLiteral("arp"), arpArray},
     };
 
     const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
@@ -382,6 +474,7 @@ void GrooveStation::savePattern(int pattern) {
                     static_cast<float>(m_pCells[t][s]->get()), std::memory_order_relaxed);
         }
     }
+    storeArpSettings(pattern);
 }
 
 void GrooveStation::loadPattern(int pattern) {
@@ -391,6 +484,10 @@ void GrooveStation::loadPattern(int pattern) {
         for (int s = 0; s < kSteps; ++s) {
             m_pCells[t][s]->set(m_patterns[pattern][t][s].load(std::memory_order_relaxed));
         }
+    }
+    applyArpSettings(pattern);
+    for (auto& arpState : m_arpStates) {
+        arpState.currentNote = -1;
     }
     if (m_pSynth) {
         m_pSynth->allNotesOff();
@@ -430,6 +527,11 @@ void GrooveStation::handleControls(double barBeat) {
         if (m_pSynth) {
             m_pSynth->allNotesOff();
         }
+        for (auto& arpState : m_arpStates) {
+            arpState.seqCount = 0;
+            arpState.latchedCount = 0;
+            arpState.currentNote = -1;
+        }
     }
     m_previousClear = clear;
 
@@ -449,6 +551,9 @@ void GrooveStation::handleControls(double barBeat) {
                 if (m_pSynth) {
                     m_pSynth->allNotesOff(st);
                 }
+                m_arpStates[st].seqCount = 0;
+                m_arpStates[st].latchedCount = 0;
+                m_arpStates[st].currentNote = -1;
             }
             m_pClearTracks[t]->set(0.0);
         }
@@ -477,6 +582,8 @@ void GrooveStation::handleControls(double barBeat) {
 
     // Synth macros & presets
     if (m_pSynth) {
+        syncArpSettings(0, barBeat);
+        syncArpSettings(1, barBeat);
         m_pSynth->setPreset(0, static_cast<int>(m_pSamples[kDrumTracks]->get()));
         m_pSynth->setPreset(1, static_cast<int>(m_pSamples[kDrumTracks + 1]->get()));
         m_pSynth->setMacroCutoff(0, static_cast<float>(m_pSynth1Cutoff->get()));
@@ -492,7 +599,11 @@ void GrooveStation::handleControls(double barBeat) {
             const int raw = static_cast<int>(s1On);
             const int8_t note = static_cast<int8_t>(raw & 0x7F);
             const float vel = static_cast<float>((raw >> 7) & 0x7F) / 127.f;
-            m_pSynth->noteOn(0, note, std::max(0.2f, vel));
+            // Always tracked, so toggling the arp mid-chord works
+            arpLiveNoteOn(0, note, std::max(0.2f, vel), barBeat);
+            if (!m_arpSettings[0].enabled) {
+                m_pSynth->noteOn(0, note, std::max(0.2f, vel));
+            }
             m_lastSynthNote[0] = note;
             m_pSynth1NoteOn->set(0.0);
 
@@ -512,7 +623,10 @@ void GrooveStation::handleControls(double barBeat) {
 
         const double s1Off = m_pSynth1NoteOff->get();
         if (s1Off >= 0.0) {
-            m_pSynth->noteOff(0, static_cast<int8_t>(s1Off));
+            arpLiveNoteOff(0, static_cast<int8_t>(s1Off));
+            if (!m_arpSettings[0].enabled) {
+                m_pSynth->noteOff(0, static_cast<int8_t>(s1Off));
+            }
             m_pSynth1NoteOff->set(-1.0);
         }
 
@@ -521,7 +635,10 @@ void GrooveStation::handleControls(double barBeat) {
             const int raw = static_cast<int>(s2On);
             const int8_t note = static_cast<int8_t>(raw & 0x7F);
             const float vel = static_cast<float>((raw >> 7) & 0x7F) / 127.f;
-            m_pSynth->noteOn(1, note, std::max(0.2f, vel));
+            arpLiveNoteOn(1, note, std::max(0.2f, vel), barBeat);
+            if (!m_arpSettings[1].enabled) {
+                m_pSynth->noteOn(1, note, std::max(0.2f, vel));
+            }
             m_lastSynthNote[1] = note;
             m_pSynth2NoteOn->set(0.0);
 
@@ -539,7 +656,10 @@ void GrooveStation::handleControls(double barBeat) {
 
         const double s2Off = m_pSynth2NoteOff->get();
         if (s2Off >= 0.0) {
-            m_pSynth->noteOff(1, static_cast<int8_t>(s2Off));
+            arpLiveNoteOff(1, static_cast<int8_t>(s2Off));
+            if (!m_arpSettings[1].enabled) {
+                m_pSynth->noteOff(1, static_cast<int8_t>(s2Off));
+            }
             m_pSynth2NoteOff->set(-1.0);
         }
     }
@@ -557,6 +677,14 @@ void GrooveStation::handleControls(double barBeat) {
             }
             if (m_pSynth) {
                 m_pSynth->allNotesOff();
+            }
+            // Arp sets stop with the transport, and held keys are forgotten
+            // (allNotesOff above already silenced them): press again to play
+            for (auto& arpState : m_arpStates) {
+                arpState.seqCount = 0;
+                arpState.heldCount = 0;
+                arpState.latchedCount = 0;
+                arpState.currentNote = -1;
             }
         }
     }
@@ -665,7 +793,7 @@ void GrooveStation::trigger(int track, float velocity, int sampleOverride) {
     pFree->active = true;
 }
 
-void GrooveStation::playStep(long long due) {
+void GrooveStation::playStep(long long due, double barBeat) {
     const int pattern = m_pattern.load(std::memory_order_relaxed);
 
     for (int t = 0; t < kTracks; ++t) {
@@ -679,28 +807,57 @@ void GrooveStation::playStep(long long due) {
                 trigger(t, static_cast<float>(velocity));
             } else if (m_pSynth) {
                 const int st = t - kDrumTracks;
-                bool anyNote = false;
-                for (const auto& note : m_synthPatterns[pattern][st][trackStep]) {
-                    if (note.midiNote >= 0) {
-                        anyNote = true;
+                if (m_arpSettings[st].enabled) {
+                    // Arpeggiate this step's chord (or the fallback note)
+                    // instead of firing it all at once in process()
+                    std::array<ArpNote, kMaxChordNotes> seqNotes{};
+                    int seqCount = 0;
+                    int maxGateSteps = 1;
+                    for (const auto& note : m_synthPatterns[pattern][st][trackStep]) {
+                        if (note.midiNote >= 0) {
+                            seqNotes[seqCount++] = ArpNote{note.midiNote,
+                                    note.velocity > 0.f
+                                            ? note.velocity
+                                            : static_cast<float>(velocity)};
+                            maxGateSteps = std::max(maxGateSteps, static_cast<int>(note.gateSteps));
+                        }
+                    }
+                    if (seqCount == 0) {
+                        // A cell tapped in the sequencer has no note: it
+                        // arpeggiates the last one of this synth
+                        seqNotes[0] = ArpNote{m_lastSynthNote[st], static_cast<float>(velocity)};
+                        seqCount = 1;
+                    }
+                    arpSetSequencerNotes(st,
+                            seqNotes,
+                            seqCount,
+                            barBeat + maxGateSteps * 0.25,
+                            barBeat);
+                } else {
+                    bool anyNote = false;
+                    for (const auto& note : m_synthPatterns[pattern][st][trackStep]) {
+                        if (note.midiNote >= 0) {
+                            anyNote = true;
+                            const int64_t gateFrames = std::max<int64_t>(
+                                    1,
+                                    static_cast<int64_t>(m_stepFrames
+                                            * std::max<int>(1, note.gateSteps) * 0.85));
+                            m_pSynth->noteOn(st,
+                                    note.midiNote,
+                                    note.velocity > 0.f ? note.velocity : static_cast<float>(velocity),
+                                    gateFrames);
+                        }
+                    }
+                    if (!anyNote) {
+                        // A cell tapped in the sequencer has no note: it plays the
+                        // last one of this synth, instead of staying silent
                         const int64_t gateFrames = std::max<int64_t>(
-                                1,
-                                static_cast<int64_t>(m_stepFrames * std::max<int>(1, note.gateSteps) * 0.85));
+                                1, static_cast<int64_t>(m_stepFrames * 0.85));
                         m_pSynth->noteOn(st,
-                                note.midiNote,
-                                note.velocity > 0.f ? note.velocity : static_cast<float>(velocity),
+                                m_lastSynthNote[st],
+                                static_cast<float>(velocity),
                                 gateFrames);
                     }
-                }
-                if (!anyNote) {
-                    // A cell tapped in the sequencer has no note: it plays the
-                    // last one of this synth, instead of staying silent
-                    const int64_t gateFrames = std::max<int64_t>(
-                            1, static_cast<int64_t>(m_stepFrames * 0.85));
-                    m_pSynth->noteOn(st,
-                            m_lastSynthNote[st],
-                            static_cast<float>(velocity),
-                            gateFrames);
                 }
             }
         }
@@ -709,6 +866,301 @@ void GrooveStation::playStep(long long due) {
     // Active track playhead for global step
     const int activeLength = static_cast<int>(m_pLengths[m_activeTrack]->get());
     m_pStep->set(wrapStep(due, activeLength));
+}
+
+uint32_t GrooveStation::packArpSettings(const ArpSettings& settings) {
+    const uint32_t gatePercent = static_cast<uint32_t>(
+            std::clamp(std::round(settings.gate * 100.f), 0.f, 255.f));
+    return (settings.enabled ? 1u : 0u)
+            | (settings.latch ? 2u : 0u)
+            | (static_cast<uint32_t>(std::clamp(settings.mode, 0, 3)) << 2)
+            | (static_cast<uint32_t>(std::clamp(settings.rate, 0, 3)) << 4)
+            | (static_cast<uint32_t>(std::clamp(settings.octaves, 0, 3)) << 6)
+            | (gatePercent << 8);
+}
+
+GrooveStation::ArpSettings GrooveStation::unpackArpSettings(uint32_t packed) {
+    ArpSettings settings;
+    settings.enabled = (packed & 1u) != 0;
+    settings.latch = (packed & 2u) != 0;
+    settings.mode = static_cast<int>((packed >> 2) & 3u);
+    settings.rate = static_cast<int>((packed >> 4) & 3u);
+    settings.octaves = std::clamp(static_cast<int>((packed >> 6) & 3u), 1, 3);
+    settings.gate = static_cast<float>((packed >> 8) & 0xFFu) / 100.f;
+    return settings;
+}
+
+void GrooveStation::storeArpSettings(int pattern) {
+    for (int st = 0; st < kSynthTracks; ++st) {
+        ArpSettings settings;
+        settings.enabled = m_pArpOn[st]->get() > 0;
+        settings.latch = m_pArpLatch[st]->get() > 0;
+        settings.mode = std::clamp(static_cast<int>(m_pArpMode[st]->get()), 0, kArpModeCount - 1);
+        settings.rate = std::clamp(static_cast<int>(m_pArpRate[st]->get()), 0, kArpRateCount - 1);
+        settings.octaves = std::clamp(static_cast<int>(m_pArpOctaves[st]->get()), 1, 3);
+        settings.gate = std::clamp(static_cast<float>(m_pArpGate[st]->get()), 0.05f, 0.95f);
+        m_arpPatternSettings[pattern][st].store(
+                packArpSettings(settings), std::memory_order_relaxed);
+    }
+}
+
+void GrooveStation::applyArpSettings(int pattern) {
+    for (int st = 0; st < kSynthTracks; ++st) {
+        const ArpSettings settings = unpackArpSettings(
+                m_arpPatternSettings[pattern][st].load(std::memory_order_relaxed));
+        m_pArpOn[st]->set(settings.enabled ? 1.0 : 0.0);
+        m_pArpLatch[st]->set(settings.latch ? 1.0 : 0.0);
+        m_pArpMode[st]->set(settings.mode);
+        m_pArpRate[st]->set(settings.rate);
+        m_pArpOctaves[st]->set(settings.octaves);
+        m_pArpGate[st]->set(settings.gate);
+    }
+}
+
+void GrooveStation::syncArpSettings(int synth, double barBeat) {
+    ArpSettings settings;
+    settings.enabled = m_pArpOn[synth]->get() > 0;
+    settings.latch = m_pArpLatch[synth]->get() > 0;
+    settings.mode = std::clamp(static_cast<int>(m_pArpMode[synth]->get()), 0, kArpModeCount - 1);
+    settings.rate = std::clamp(static_cast<int>(m_pArpRate[synth]->get()), 0, kArpRateCount - 1);
+    settings.octaves = std::clamp(static_cast<int>(m_pArpOctaves[synth]->get()), 1, 3);
+    settings.gate = std::clamp(static_cast<float>(m_pArpGate[synth]->get()), 0.05f, 0.95f);
+
+    ArpState& state = m_arpStates[synth];
+    if (m_arpSettings[synth].enabled && !settings.enabled) {
+        if (state.currentNote >= 0) {
+            m_pSynth->noteOff(synth, state.currentNote);
+            state.currentNote = -1;
+        }
+        state.seqCount = 0;
+        // Keys still held sound as a plain chord again
+        for (int i = 0; i < state.heldCount; ++i) {
+            m_pSynth->noteOn(synth, state.held[i].note, state.held[i].velocity);
+        }
+    } else if (!m_arpSettings[synth].enabled && settings.enabled) {
+        for (int i = 0; i < state.heldCount; ++i) {
+            m_pSynth->noteOff(synth, state.held[i].note);
+        }
+        state.currentNote = -1;
+        state.seqCount = 0;
+        state.position = 0;
+        state.lastIndex = -1;
+        if (state.heldCount > 0 || (settings.latch && state.latchedCount > 0)) {
+            const double interval = arpRateBeats(settings.rate);
+            state.nextTriggerBeat = m_pQuantize->get() > 0
+                    ? std::ceil(barBeat / interval) * interval
+                    : barBeat;
+        }
+    }
+    if (m_arpSettings[synth].latch && !settings.latch) {
+        state.latchedCount = 0;
+    } else if (!m_arpSettings[synth].latch && settings.latch && settings.enabled
+            && state.heldCount == 0 && state.latchedCount > 0 && state.seqCount == 0) {
+        // Latch switched on after the chord was released: catch it at once
+        const double interval = arpRateBeats(settings.rate);
+        state.nextTriggerBeat = m_pQuantize->get() > 0
+                ? std::ceil(barBeat / interval) * interval
+                : barBeat;
+    }
+    m_arpSettings[synth] = settings;
+}
+
+void GrooveStation::arpLiveNoteOn(int synth, int8_t note, float velocity, double barBeat) {
+    ArpState& state = m_arpStates[synth];
+    for (int i = 0; i < state.heldCount; ++i) {
+        if (state.held[i].note == note) {
+            state.held[i].velocity = velocity;
+            state.latchedNotes = state.held;
+            state.latchedCount = state.heldCount;
+            return;
+        }
+    }
+    if (state.heldCount >= kArpHeldNotes) {
+        return;
+    }
+    const bool wasEmpty = state.heldCount == 0;
+    state.held[state.heldCount++] = ArpNote{note, velocity};
+    // Keep the latch snapshot at the last chord actually pressed, so it
+    // still holds the full chord after the keys are released one by one
+    state.latchedNotes = state.held;
+    state.latchedCount = state.heldCount;
+    if (wasEmpty && m_arpSettings[synth].enabled && state.seqCount == 0) {
+        const double interval = arpRateBeats(m_arpSettings[synth].rate);
+        state.nextTriggerBeat = m_pQuantize->get() > 0
+                ? std::ceil(barBeat / interval) * interval
+                : barBeat;
+    }
+}
+
+void GrooveStation::arpLiveNoteOff(int synth, int8_t note) {
+    ArpState& state = m_arpStates[synth];
+    for (int i = 0; i < state.heldCount; ++i) {
+        if (state.held[i].note == note) {
+            for (int j = i + 1; j < state.heldCount; ++j) {
+                state.held[j - 1] = state.held[j];
+            }
+            --state.heldCount;
+            return;
+        }
+    }
+}
+
+void GrooveStation::arpSetSequencerNotes(int synth,
+        const std::array<ArpNote, kMaxChordNotes>& notes,
+        int count,
+        double untilBeat,
+        double barBeat) {
+    ArpState& state = m_arpStates[synth];
+    state.seqNotes = notes;
+    state.seqCount = std::clamp(count, 0, kMaxChordNotes);
+    state.seqUntilBeat = untilBeat;
+    // A new step's chord starts the pattern from its root, at once
+    state.position = 0;
+    state.lastIndex = -1;
+    state.nextTriggerBeat = barBeat;
+}
+
+int GrooveStation::arpNextIndex(int synth, int count) {
+    ArpState& state = m_arpStates[synth];
+    if (count <= 1) {
+        state.lastIndex = 0;
+        return 0;
+    }
+    int index = 0;
+    switch (m_arpSettings[synth].mode) {
+        case 1: // Down
+            index = count - 1 - (state.position % count);
+            break;
+        case 2: { // Up-down, endpoints played once per turn
+            const int period = 2 * count - 2;
+            const int step = state.position % period;
+            index = step < count ? step : period - step;
+            break;
+        }
+        case 3: { // Random, without repeating the previous note
+            std::uniform_int_distribution<int> pick(0, count - 1);
+            do {
+                index = pick(m_random);
+            } while (index == state.lastIndex);
+            break;
+        }
+        case 0:
+        default: // Up
+            index = state.position % count;
+            break;
+    }
+    ++state.position;
+    state.lastIndex = index;
+    return index;
+}
+
+void GrooveStation::processArpeggiator(int synth, double barBeat) {
+    ArpState& state = m_arpStates[synth];
+    const ArpSettings& settings = m_arpSettings[synth];
+    if (!settings.enabled) {
+        state.seqCount = 0;
+        if (state.currentNote >= 0) {
+            m_pSynth->noteOff(synth, state.currentNote);
+            state.currentNote = -1;
+        }
+        return;
+    }
+    if (state.seqCount > 0 && barBeat >= state.seqUntilBeat) {
+        state.seqCount = 0;
+    }
+    // The sequencer's chord wins while it is active; held keys are the
+    // source when no step is sounding (e.g. transport stopped)
+    const ArpNote* pSource = nullptr;
+    int sourceCount = 0;
+    if (state.seqCount > 0) {
+        pSource = state.seqNotes.data();
+        sourceCount = state.seqCount;
+    } else if (state.heldCount > 0) {
+        pSource = state.held.data();
+        sourceCount = state.heldCount;
+    } else if (settings.latch && state.latchedCount > 0) {
+        pSource = state.latchedNotes.data();
+        sourceCount = state.latchedCount;
+    } else {
+        return;
+    }
+    if (barBeat + 1e-9 < state.nextTriggerBeat) {
+        return;
+    }
+
+    // Sorted, de-duplicated source notes, repeated per arp octave
+    std::array<ArpNote, kArpHeldNotes> sorted{};
+    int sortedCount = 0;
+    for (int i = 0; i < sourceCount; ++i) {
+        const ArpNote& candidate = pSource[i];
+        if (candidate.note < 0) {
+            continue;
+        }
+        bool duplicate = false;
+        for (int j = 0; j < sortedCount; ++j) {
+            if (sorted[j].note == candidate.note) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            sorted[sortedCount++] = candidate;
+        }
+    }
+    if (sortedCount == 0) {
+        return;
+    }
+    // Insertion sort: at most 16 notes, and only on arp triggers
+    for (int i = 1; i < sortedCount; ++i) {
+        const ArpNote value = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j].note > value.note) {
+            sorted[j + 1] = sorted[j];
+            --j;
+        }
+        sorted[j + 1] = value;
+    }
+
+    std::array<int8_t, kArpHeldNotes * 3> pitches{};
+    std::array<float, kArpHeldNotes * 3> velocities{};
+    int pitchCount = 0;
+    for (int octave = 0; octave < settings.octaves; ++octave) {
+        for (int i = 0; i < sortedCount; ++i) {
+            const int pitch = static_cast<int>(sorted[i].note) + 12 * octave;
+            if (pitch <= 127) {
+                pitches[pitchCount] = static_cast<int8_t>(pitch);
+                velocities[pitchCount] = sorted[i].velocity;
+                ++pitchCount;
+            }
+        }
+    }
+    if (pitchCount == 0) {
+        return;
+    }
+
+    const int index = arpNextIndex(synth, pitchCount);
+    const int8_t chosen = pitches[index];
+    if (state.currentNote >= 0 && state.currentNote != chosen) {
+        m_pSynth->noteOff(synth, state.currentNote);
+    }
+    const double intervalBeats = arpRateBeats(settings.rate);
+    const int64_t gateFrames = std::max<int64_t>(
+            1,
+            static_cast<int64_t>(
+                    static_cast<double>(m_stepFrames) * (intervalBeats / 0.25) * settings.gate));
+    m_pSynth->noteOn(synth, chosen, velocities[index], gateFrames);
+    state.currentNote = chosen;
+
+    state.nextTriggerBeat += intervalBeats;
+    if (state.nextTriggerBeat <= barBeat) {
+        // Fell behind (set registered late, tempo jump): keep the phase
+        // but do not burst-fire the skipped notes
+        const double skipped = std::ceil((barBeat - state.nextTriggerBeat) / intervalBeats);
+        state.nextTriggerBeat += skipped * intervalBeats;
+        if (state.nextTriggerBeat <= barBeat) {
+            state.nextTriggerBeat += intervalBeats;
+        }
+    }
 }
 
 void GrooveStation::process(double barBeat, double previousBarBeat, float* pLeft, float* pRight) {
@@ -728,7 +1180,7 @@ void GrooveStation::process(double barBeat, double previousBarBeat, float* pLeft
         const long long due = position >= step + swing ? step : step - 1;
         if (due > m_lastFired) {
             m_lastFired = due;
-            playStep(due);
+            playStep(due, barBeat);
         } else if (due < m_lastFired - 2) {
             m_lastFired = due;
         }
@@ -790,6 +1242,12 @@ void GrooveStation::process(double barBeat, double previousBarBeat, float* pLeft
             const bool isAudible = audible(kDrumTracks + st);
             if (!isAudible && m_prevSynthAudible[st]) {
                 m_pSynth->allNotesOff(st);
+            }
+            if (!isAudible) {
+                m_arpStates[st].seqCount = 0;
+                m_arpStates[st].currentNote = -1;
+            } else {
+                processArpeggiator(st, barBeat);
             }
             m_prevSynthAudible[st] = isAudible;
         }
